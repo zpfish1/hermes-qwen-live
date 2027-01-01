@@ -4,7 +4,7 @@
 
 **Windows 用户请先读下方安装步骤。** 这是源码补丁，尚未完成 Windows 实机验收。下载本仓库 ZIP 后解压并将含 setup.py 的目录命名为 QwenLive。若要在 Orca 调度多个智能体，请接着安装 [Orca 插件](https://github.com/zpfish1/orca-qwen-live)。
 
-[版本记录](CHANGELOG.md) · [音频调优](TUNING.md) · [隐私](SECURITY.md) · [上游声明](NOTICE.md)
+[下载预览包](https://github.com/zpfish1/hermes-qwen-live/releases/download/v0.1.0-beta.2/hermes-qwen-live.zip) · [MIT 许可](LICENSE) · [版本记录](CHANGELOG.md) · [音频调优](TUNING.md) · [隐私](SECURITY.md) · [上游声明](NOTICE.md)
 
 ## 1　准备独立工作目录
 
