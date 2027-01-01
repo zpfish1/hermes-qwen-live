@@ -1,0 +1,1324 @@
+diff --git a/apps/desktop/src/app/settings/config-settings.tsx b/apps/desktop/src/app/settings/config-settings.tsx
+index 93867094117..d894ff4ab0c 100644
+--- a/apps/desktop/src/app/settings/config-settings.tsx
++++ b/apps/desktop/src/app/settings/config-settings.tsx
+@@ -108,6 +108,7 @@ const VOICE_MODE_LABELS = {
+   'gpt-live': 'GPT-Live',
+   'grok-live': 'Grok Voice',
+   'gemini-live': 'Gemini Live',
++  'qwen-live': 'Qwen Audio 4 Live · 百炼',
+   'elevenlabs-live': 'ElevenLabs Realtime'
+ }
+ 
+diff --git a/apps/desktop/src/app/settings/constants.ts b/apps/desktop/src/app/settings/constants.ts
+index 6a43cf14216..620d5bc94bd 100644
+--- a/apps/desktop/src/app/settings/constants.ts
++++ b/apps/desktop/src/app/settings/constants.ts
+@@ -287,7 +287,7 @@ export const ENUM_OPTIONS: Record<string, string[]> = {
+   'stt.provider': ['local', 'groq', 'openai', 'nous', 'mistral', 'xai', 'elevenlabs', 'deepinfra', 'gemini'],
+   // How the desktop voice conversation is wired — speech/voice/live.py owns the
+   // full-duplex live branches (speech/voice/live_engines.py, delegating to Hermes).
+-  'voice.voice_chat_mode': ['auto', 'chained', 'gpt-live', 'grok-live', 'gemini-live', 'elevenlabs-live'],
++  'voice.voice_chat_mode': ['auto', 'chained', 'gpt-live', 'grok-live', 'gemini-live', 'elevenlabs-live', 'qwen-live'],
+   'voice.elevenlabs_live.model': ['eleven_realtime_v1_mini', 'eleven_realtime_v1_max'],
+   'voice.gemini_live.model': [
+     'gemini-3.8-live',
+diff --git a/apps/desktop/src/app/settings/live-voice-access.test.tsx b/apps/desktop/src/app/settings/live-voice-access.test.tsx
+index 93012ca7b6a..5c4ff7dcc1f 100644
+--- a/apps/desktop/src/app/settings/live-voice-access.test.tsx
++++ b/apps/desktop/src/app/settings/live-voice-access.test.tsx
+@@ -383,3 +383,27 @@ describe('LiveVoiceAccess: GPT-Live on Nous credits', () => {
+     expect(screen.queryByRole('option', { name: 'Nous credits only' })).toBeNull()
+   })
+ })
++
++it('keeps Qwen Live credentials separate and refuses a plan key', async () => {
++  const api = await import('@/api/config')
++  const save = vi.spyOn(api, 'setEnvVar').mockResolvedValue({ ok: true })
++  try {
++    vi.mocked(fetchVoiceLiveStatus).mockResolvedValueOnce({
++      ...status,
++      engines: { ...status.engines, 'qwen-live': { ...engine({ apiKey: false, subscription: false }), auth: 'api_key' } }
++    })
++    renderPanel({})
++    const qwen = await row('qwen-live')
++    const password = qwen.getByLabelText('普通百炼 API Key')
++    const button = qwen.getByText('保存千问语音密钥')
++    fireEvent.change(qwen.getByLabelText('北京业务空间 ID'), { target: { value: 'test-space' } })
++    fireEvent.change(password, { target: { value: 'sk-sp-test' } })
++    fireEvent.click(button)
++    expect(save).not.toHaveBeenCalled()
++    fireEvent.change(password, { target: { value: 'sk-test.example_1.test-2' } })
++    await act(async () => { fireEvent.click(button) })
++    expect(save).toHaveBeenCalledWith('QWEN_LIVE_API_KEY', 'test-space:sk-test.example_1.test-2', undefined)
++  } finally {
++    save.mockRestore()
++  }
++})
+diff --git a/apps/desktop/src/app/settings/live-voice-access.tsx b/apps/desktop/src/app/settings/live-voice-access.tsx
+index e5003477ccf..1fab43d34b8 100644
+--- a/apps/desktop/src/app/settings/live-voice-access.tsx
++++ b/apps/desktop/src/app/settings/live-voice-access.tsx
+@@ -1,5 +1,7 @@
+ import { useCallback, useEffect, useRef, useState } from 'react'
+ 
++import { setEnvVar } from '@/api/config'
++import { Input } from '@/components/ui/input'
+ import type { ProfileScope } from '@/api/client'
+ import { StatusLabel } from '@/app/redesign/status-label'
+ import { Button } from '@/components/ui/button'
+@@ -61,6 +63,7 @@ function liveCredentialChain(auth: LiveAuthMode, held: HeldCredentials): LiveCre
+ 
+ /** Whose API key each engine reads, as the Keys page names it. */
+ const KEY_NAME: Record<LiveEngineMode, string> = {
++  'qwen-live': 'Qwen Live',
+   'elevenlabs-live': 'ElevenLabs',
+   'gemini-live': 'Gemini',
+   'gpt-live': 'OpenAI',
+@@ -152,7 +155,8 @@ export function LiveVoiceAccess({ authFor, onAuthChange, profile }: LiveVoiceAcc
+               subscription: false
+             }
+           }
+-          key={mode}
++          key={mode + (scopedProfile ?? '')}
++          reload={reload}
+           keysEditable={keysEditable}
+           mode={mode}
+           nousRefresh={status.engines[mode]?.nousLogin === 'refresh'}
+@@ -166,6 +170,7 @@ export function LiveVoiceAccess({ authFor, onAuthChange, profile }: LiveVoiceAcc
+ }
+ 
+ interface EngineAccessRowProps {
++  reload: () => void
+   authFor: (key: string) => unknown
+   /** The Nous login has expired and the next call refreshes it. */
+   nousRefresh: boolean
+@@ -251,6 +256,7 @@ function readinessLabel(kinds: ReturnType<typeof useVoiceKindsCopy>, ready: bool
+ }
+ 
+ function EngineAccessRow({
++  reload,
+   authFor,
+   held,
+   keysEditable,
+@@ -318,12 +324,13 @@ function EngineAccessRow({
+         <span className="text-muted-foreground">
+           {held.apiKey ? c.voiceAccessKeyAdded(vendor) : c.voiceAccessKeyMissing(vendor)}
+         </span>
+-        {held.apiKey || !keysEditable ? null : (
++        {mode === 'qwen-live' || held.apiKey || !keysEditable ? null : (
+           <Button onClick={() => requestRoute(engineKeyRoute(mode))} size="sm" variant="outline">
+             {c.voiceAccessAddKey}
+           </Button>
+         )}
+       </div>
++      {mode === 'qwen-live' && keysEditable ? <QwenCredentials scope={scope} reload={reload} saved={held.apiKey} /> : null}
+       {nousRoute ? (
+         <span className="text-muted-foreground" data-testid="voice-engine-nous">
+           {nousRefresh ? c.voiceAccessNousRefresh : c.voiceAccessNous(held.nous === true)}
+@@ -333,3 +340,49 @@ function EngineAccessRow({
+     </div>
+   )
+ }
++
++
++function QwenCredentials({ scope, reload, saved }: { scope?: ProfileScope; reload: () => void; saved: boolean }) {
++  const [workspace, setWorkspace] = useState('')
++  const [secret, setSecret] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [message, setMessage] = useState('')
++  const save = async () => {
++    const id = workspace.trim()
++    const key = secret.trim()
++    if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/.test(id)) {
++      setMessage('请填写北京业务空间 ID，不要填写完整网址。')
++      return
++    }
++    if (key.startsWith('sk-sp-')) {
++      setMessage('这是套餐密钥，请改用同一业务空间的按量付费密钥。')
++      return
++    }
++    if (!/^sk-[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*$/.test(key)) {
++      setMessage('请检查普通百炼密钥是否复制完整，有无空格或脱敏符号。')
++      return
++    }
++    setBusy(true)
++    try {
++      const result = await setEnvVar('QWEN_LIVE_API_KEY', id + ':' + key, scope)
++      if (!result.ok) throw new Error()
++      setSecret('')
++      setWorkspace('')
++      setMessage('已保存，尚未验证云端权限。')
++      reload()
++    } catch {
++      setMessage('保存失败，请检查网关连接。')
++    } finally {
++      setBusy(false)
++    }
++  }
++  return (
++    <div className="grid gap-2">
++      <p>仅用于千问实时语音。通话时音频和对话上下文会发往百炼，可能单独计费。</p>
++      <Input disabled={busy} aria-label="北京业务空间 ID" placeholder="北京业务空间 ID" value={workspace} onChange={e => setWorkspace(e.target.value)} />
++      <Input disabled={busy} type="password" autoComplete="off" aria-label="普通百炼 API Key" placeholder="普通百炼 API Key" value={secret} onChange={e => setSecret(e.target.value)} />
++      <Button type="button" disabled={busy || !workspace || !secret} onClick={() => void save()} size="sm" variant="outline">{saved ? '更新千问语音密钥' : '保存千问语音密钥'}</Button>
++      <span role="status">{message}</span>
++    </div>
++  )
++}
+diff --git a/apps/desktop/src/lib/realtime-socket-live.test.ts b/apps/desktop/src/lib/realtime-socket-live.test.ts
+index b42572ff277..8aceed33162 100644
+--- a/apps/desktop/src/lib/realtime-socket-live.test.ts
++++ b/apps/desktop/src/lib/realtime-socket-live.test.ts
+@@ -1,6 +1,7 @@
+ // @vitest-environment jsdom
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ 
++import { QwenEcho } from './qwen-echo'
+ import { heardPrefix, RealtimeSocketLiveSession } from './realtime-socket-live'
+ import { openRealtimeMic } from './realtime-socket-mic'
+ import { RealtimePlayback } from './realtime-socket-playback'
+@@ -122,6 +123,7 @@ function playbackClock() {
+   const clock = {
+     install: () => vi.stubGlobal('AudioContext', FakeAudioContext),
+     now: 0,
++    times: [] as number[],
+     /** Every chunk's source node. */
+     sources: [] as Array<{ onended: (() => void) | null }>,
+     /** Audio chunks started on the speaker. */
+@@ -142,7 +144,8 @@ function playbackClock() {
+         buffer: null,
+         connect: () => undefined,
+         onended: null as (() => void) | null,
+-        start: () => {
++        start: (at: number) => {
++          clock.times.push(at)
+           clock.started += 1
+         },
+         stop: () => undefined
+@@ -174,6 +177,7 @@ function micRig() {
+   const channelOf = new Map<Capture, number>()
+   /** Gain nodes of the 24 kHz playback context (the voice's output level). */
+   const voiceGains: Array<{ value: number }> = []
++  let blockSize = 4096
+   let processor: { onaudioprocess: ((event: unknown) => void) | null } | null = null
+ 
+   const getUserMedia = async ({ audio }: { audio: MediaTrackConstraints }) => {
+@@ -196,7 +200,8 @@ function micRig() {
+     createChannelMerger() {
+       return { connect: () => undefined }
+     }
+-    createScriptProcessor() {
++    createScriptProcessor(size: number) {
++      blockSize = size
+       processor = { connect: () => undefined, disconnect: () => undefined, onaudioprocess: null } as never
+ 
+       return processor
+@@ -237,11 +242,11 @@ function micRig() {
+     }
+ 
+     processor?.onaudioprocess?.({
+-      inputBuffer: { getChannelData: (channel: number) => new Float32Array(4096).fill(level(channel)) }
++      inputBuffer: { getChannelData: (channel: number) => new Float32Array(blockSize).fill(level(channel)) }
+     })
+   }
+ 
+-  return { FakeAudioContext, getUserMedia, hear, voiceAudible }
++  return { FakeAudioContext, getUserMedia, hear, voiceAudible, gain: () => voiceGains.at(-1)?.value }
+ }
+ 
+ /** Peak sample of each mic frame sent since `from`. */
+@@ -1098,3 +1103,160 @@ describe('RealtimeSocketLiveSession (ElevenLabs)', () => {
+     expect(await closeAfter(30_000, 1006)).toBe('connection_lost')
+   })
+ })
++
++it('Qwen Live connects explicitly, mutes, delegates once and relays a result', async () => {
++  const api = installApi('')
++  const { h, session, socket } = await connect(handlers(), 'qwen-live')
++  expect(api.mock.calls[0][0]).toMatchObject({ body: { engine: 'qwen-live' } })
++  expect(socket.protocols).toEqual(['hermes-qwen.ephemeral-xai'])
++  socket.receive({ type: 'session.updated' })
++  session.setMuted(true)
++  session.setMuted(false)
++  expect(socket.sent.slice(-2).map(x => x.type)).toEqual(['session.input_audio.mute', 'session.input_audio.unmute'])
++  const call = { args: { request: 'read netlist' }, callId: 'one', name: 'ask_hermes' }
++  finishCall(socket, call)
++  finishCall(socket, call)
++  expect(h.onDelegation).toHaveBeenCalledTimes(1)
++  session.speak('one', 'Ready.')
++  expect(JSON.stringify(socket.sent)).toContain('Ready.')
++  session.close()
++})
++
++it('Qwen buffers jitter only once and cancels queued audio on interruption', () => {
++  const clock = playbackClock()
++  clock.install()
++  const playback = new RealtimePlayback(vi.fn(), 0.10)
++  playback.play(ONE_SECOND, 'first', 0)
++  clock.now = 1.07
++  playback.play(ONE_SECOND, 'first', 0)
++  expect(clock.times).toEqual([0.1, 1.1])
++  playback.cutAtHeard()
++  playback.flush()
++  playback.play(ONE_SECOND, 'first', 0)
++  expect(clock.started).toBe(2)
++  playback.play(ONE_SECOND, 'next', 0)
++  expect(clock.started).toBe(3)
++  playback.close()
++})
++
++it('Qwen sends short frames, ignores speaker echo and ducks for sustained near-end speech', async () => {
++  const rig = micRig()
++  Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: rig.getUserMedia } })
++  vi.stubGlobal('AudioContext', rig.FakeAudioContext)
++  installApi('')
++  const { session, socket } = await connect(handlers(), 'qwen-live')
++  socket.receive({ type: 'session.updated' })
++  socket.receive({ type: 'response.audio.delta', delta: ONE_SECOND, item_id: 'test' })
++  for (let i = 0; i < 5; i++) rig.hear(0, 0.2)
++  expect(sentPeaks(socket)).toHaveLength(8)
++  expect(rig.voiceAudible()).toBe(true)
++  for (let i = 0; i < 3; i++) rig.hear(0.1, 0.2)
++  expect(rig.voiceAudible()).toBe(true)
++  rig.hear(0.1, 0.2)
++  expect(rig.voiceAudible()).toBe(true)
++  expect(rig.gain()).toBe(0.4)
++  socket.receive({ type: 'input_audio_buffer.speech_started' })
++  expect(rig.gain()).toBe(1)
++  session.close()
++})
++
++it('Qwen grows its jitter reserve on a late burst and sheds it during steady playback', () => {
++  const clock = playbackClock()
++  clock.install()
++  const metrics: Record<string, number>[] = []
++  const playback = new RealtimePlayback(vi.fn(), 0.1, sample => metrics.push(sample))
++  const audio = ONE_SECOND.slice(0, 10240)
++  playback.play(audio, 'a', 0)
++  clock.now = 0.46
++  playback.play(audio, 'a', 0)
++  expect(metrics.at(-1)?.target_ms).toBe(120)
++  expect(metrics.at(-1)?.starved_ms).toBeCloseTo(200)
++  playback.flush()
++  playback.play(audio, 'next', 0)
++  expect(metrics.at(-1)?.target_ms).toBe(260)
++  for (let i = 1; i <= 150; i++) {
++    clock.now = 0.46 + i * 0.16
++    playback.play(audio, 'next', 0)
++    expect(clock.times[i + 2]).toBeCloseTo(0.72 + i * 0.16)
++  }
++  playback.flush()
++  playback.play(audio, 'b', 0)
++  expect(metrics.at(-1)?.target_ms).toBe(100)
++  expect(metrics.at(-1)?.starved_ms).toBe(0)
++  playback.close()
++})
++
++it('Qwen measures local ducking and delayed transcript separately without logging speech', async () => {
++  const rig = micRig()
++  Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: rig.getUserMedia } })
++  vi.stubGlobal('AudioContext', rig.FakeAudioContext)
++  installApi('')
++  const { session, socket } = await connect(handlers(), 'qwen-live')
++  socket.receive({ type: 'session.updated' })
++  const now = vi.spyOn(performance, 'now')
++  const baseline = Math.ceil(performance.now())
++  try {
++    socket.receive({ type: 'response.audio.delta', delta: ONE_SECOND, item_id: 'test' })
++    for (let i = 1; i <= 4; i++) {
++      now.mockReturnValue(baseline + i * 32)
++      rig.hear(0.15, 0.2)
++    }
++    now.mockReturnValue(baseline + 432)
++    socket.receive({ type: 'input_audio_buffer.speech_started' })
++    const timings = socket.sent.filter(x => x.type === 'hermes.qwen.timing')
++    expect(timings).toContainEqual(expect.objectContaining({ event: 'duck', seq: 1, detect_ms: 96, duck_ms: 96 }))
++    expect(timings).toContainEqual(expect.objectContaining({ event: 'transcript', seq: 1, transcript_ms: 400, mute_ms: 400 }))
++    expect(timings.every(x => !('audio' in x) && !('text' in x))).toBe(true)
++  } finally {
++    now.mockRestore()
++    session.close()
++  }
++})
++
++it('Qwen matches delayed output across packet boundaries but allows independent speech', () => {
++  const echo = new QwenEcho()
++  const sound = (t: number) => Math.sin(2 * Math.PI * (300 * t + 850 * t * t)) * 0.3
++  const samples = Float32Array.from({ length: 7680 }, (_, i) => sound(i / 24000))
++  echo.schedule(samples.subarray(0, 3840), 1, 0.9)
++  echo.schedule(samples.subarray(3840), 1.16, 1.05)
++  const delayed = Float32Array.from({ length: 320 }, (_, i) => -0.4 * sound(0.15 + i / 16000))
++  const mixed = delayed.map((v, i) => v + 0.35 * Math.sin(2 * Math.PI * 227 * i / 16000))
++  expect(echo.matches(delayed, 1.25)).toBe(true)
++  expect(echo.matches(mixed, 1.25)).toBe(false)
++  expect(echo.matches(delayed, 0.98)).toBe(false)
++  expect(echo.matches(delayed, 1.9)).toBe(false)
++  echo.reset()
++  expect(echo.matches(delayed, 1.25)).toBe(false)
++})
++
++it('Qwen restores volume when a short interruption is not confirmed and avoids repeated dips', async () => {
++  const rig = micRig()
++  Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: rig.getUserMedia } })
++  vi.stubGlobal('AudioContext', rig.FakeAudioContext)
++  installApi('')
++  const { session, socket } = await connect(handlers(), 'qwen-live')
++  vi.useFakeTimers()
++  try {
++    socket.receive({ type: 'session.updated' })
++    socket.receive({ type: 'response.audio.delta', delta: ONE_SECOND, item_id: 'test' })
++    const speech = () => {
++      for (let i = 0; i < 4; i++) rig.hear(0.1, 0.2)
++    }
++    speech()
++    expect(rig.gain()).toBe(0.4)
++    vi.advanceTimersByTime(250)
++    speech()
++    vi.advanceTimersByTime(200)
++    expect(rig.gain()).toBe(0.4)
++    vi.advanceTimersByTime(140)
++    expect(rig.gain()).toBe(1)
++    rig.hear(0, 0)
++    speech()
++    expect(rig.gain()).toBe(1)
++    expect(socket.sent.filter(x => x.event === 'duck')).toHaveLength(1)
++    expect(socket.sent.filter(x => x.event === 'resume')).toHaveLength(1)
++  } finally {
++    session.close()
++    vi.useRealTimers()
++  }
++})
+diff --git a/apps/desktop/src/lib/realtime-socket-live.ts b/apps/desktop/src/lib/realtime-socket-live.ts
+index e4eb248c7d6..f048c4165d4 100644
+--- a/apps/desktop/src/lib/realtime-socket-live.ts
++++ b/apps/desktop/src/lib/realtime-socket-live.ts
+@@ -140,6 +140,12 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+   private mic: null | RealtimeMic = null
+   /** The user spoke and their words have not transcribed yet (a tool call now would precede them). */
+   private userWordsPending = false
++  private timingSequence = 0
++  private ducking = false
++  private nextDuckAt = 0
++  private quietUntil = 0
++  private pendingCut: { seq: number; first: number } | null = null
++  private timingStart = 0
+   private talkOverTimer: number | undefined = undefined
+   private abortHandshake: (() => void) | null = null
+   private keepAliveTimer: number | undefined = undefined
+@@ -159,7 +165,11 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+     this.vendor = REALTIME_SOCKET_VENDORS[engine]
+     this.handlers = handlers
+     this.owner = owner
+-    this.playback = new RealtimePlayback(speaking => this.handlers.onSpeakingChange?.(speaking))
++    this.playback = new RealtimePlayback(
++      speaking => this.handlers.onSpeakingChange?.(speaking),
++      engine === 'qwen-live' ? 0.10 : 0.02,
++      metrics => this.timing('buffer', metrics)
++    )
+     this.turns = new ResponseTurns({
+       create: () => this.send({ type: 'response.create' }),
+       say: text => {
+@@ -188,6 +198,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+     }
+ 
+     this.startedAt = Date.now()
++    this.timingStart = performance.now()
+     // Mint (or take the prewarmed grant) while the mic opens.
+     const grant = takeLiveGrant<RealtimeGrant>(this.engine, this.owner, history)
+     grant.catch(() => undefined)
+@@ -195,9 +206,13 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+     try {
+       this.mic = await openRealtimeMic(this.vendor.inputSampleRate, {
+         onFrame: frame => this.emitFrame(frame),
+-        onTalkOver: () => this.onTalkOver(),
++        onTalkOver: first => this.onTalkOver(first),
++        matchesEcho: frame => this.playback.matchesEcho(frame),
++        onSustainedSpeech: () => {
++          if (this.ducking) this.quietUntil = performance.now() + 320
++        },
+         voicePlaying: () => this.playback.active
+-      })
++      }, this.engine === 'qwen-live')
+       const minted = await grant
+ 
+       // Ended while the mic or the mint was pending: dial nothing.
+@@ -458,15 +473,52 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+     this.turns.responseDone(responseId)
+   }
+ 
+-  /** Silence the voice the moment the mic hears the user over it; the server confirms (or not). */
+-  private onTalkOver(): void {
+-    if (this.playback.silence()) {
+-      window.clearTimeout(this.talkOverTimer)
+-      this.talkOverTimer = window.setTimeout(() => this.playback.unsilence(), TALK_OVER_CONFIRM_MS)
++  private onTalkOver(first = performance.now()): void {
++    if (this.engine !== 'qwen-live') {
++      if (this.playback.silence()) {
++        window.clearTimeout(this.talkOverTimer)
++        this.talkOverTimer = window.setTimeout(() => this.playback.unsilence(), TALK_OVER_CONFIRM_MS)
++      }
++      return
++    }
++    const detected = performance.now()
++    if (detected < this.nextDuckAt || this.ducking || !this.playback.duck()) return
++    const seq = ++this.timingSequence
++    this.pendingCut = { seq, first }
++    this.ducking = true
++    this.timing('duck', {
++      seq, first_ms: first - this.timingStart, detect_ms: detected - first, duck_ms: performance.now() - first
++    })
++    this.quietUntil = detected + 320
++    // Keep a sustained interruption quiet, but bound the effect of constant noise.
++    const release = () => {
++      if (!this.ducking || this.pendingCut?.seq !== seq) return
++      const now = performance.now()
++      const remaining = Math.min(this.quietUntil, detected + 1600) - now
++      if (remaining > 1) {
++        this.talkOverTimer = window.setTimeout(release, Math.ceil(remaining))
++        return
++      }
++      this.playback.restore()
++      this.ducking = false
++      this.nextDuckAt = now + 550
++      this.timing('resume', { seq, resume_ms: now - first })
+     }
++    this.talkOverTimer = window.setTimeout(release, 320)
++  }
++
++  // Durations relative to the first loud mic callback, never wall-clock audio onset.
++  private timing(event: string, metrics: Record<string, number>): void {
++    if (this.engine === 'qwen-live') this.send({ type: 'hermes.qwen.timing', event, ...metrics })
+   }
+ 
+   private onUserSpeechStarted(): void {
++    const cutTiming = this.pendingCut
++    const received = performance.now()
++    const wasPlaying = this.playback.active
++    this.pendingCut = null
++    this.ducking = false
++    this.nextDuckAt = 0
+     window.clearTimeout(this.talkOverTimer)
+     this.userWordsPending = true
+     this.userSpeechAt = Date.now()
+@@ -484,6 +536,16 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+     }
+ 
+     this.playback.flush()
++    if (this.engine === 'qwen-live') {
++      if (cutTiming && received - cutTiming.first < 3000) {
++        this.timing('transcript', {
++          seq: cutTiming.seq, transcript_ms: received - cutTiming.first,
++          ...(wasPlaying ? { mute_ms: performance.now() - cutTiming.first } : {})
++        })
++      } else if (wasPlaying) {
++        this.timing('flush', { seq: ++this.timingSequence, mute_ms: performance.now() - received })
++      }
++    }
+     this.handlers.onUserSpeaking?.(true)
+   }
+ 
+@@ -522,7 +584,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+     // grab the top three from Hacker News.") or confirm the change ("Going with 8pm."). One that
+     // already said it gets no second turn: with nothing left to say, Grok narrated the tool's
+     // status instead ("Steering toward one recommendation, just a moment.").
+-    if (this.turns.responseWords() < SPOKEN_ACK_MIN_WORDS) {
++    if (this.engine !== 'qwen-live' && this.turns.responseWords() < SPOKEN_ACK_MIN_WORDS) {
+       this.turns.requestResponse()
+     }
+ 
+@@ -555,7 +617,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+ 
+     if (this.socket?.readyState === WS_OPEN) {
+       this.send({ audio: b64, type: 'input_audio_buffer.append' })
+-    } else if (this.pendingFrames.length < PENDING_FRAME_LIMIT) {
++    } else if (this.pendingFrames.length < PENDING_FRAME_LIMIT * (this.engine === 'qwen-live' ? 5 : 1)) {
+       this.pendingFrames.push(b64)
+     }
+   }
+@@ -617,6 +679,9 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+ 
+   setMuted(muted: boolean): void {
+     this.muted = muted
++    if (this.engine === 'qwen-live') {
++      this.send({ type: muted ? 'session.input_audio.mute' : 'session.input_audio.unmute' })
++    }
+     this.mic?.setMuted(muted)
+   }
+ 
+diff --git a/apps/desktop/src/lib/realtime-socket-mic.ts b/apps/desktop/src/lib/realtime-socket-mic.ts
+index e04a4d6ccec..b326b5df635 100644
+--- a/apps/desktop/src/lib/realtime-socket-mic.ts
++++ b/apps/desktop/src/lib/realtime-socket-mic.ts
+@@ -22,11 +22,13 @@ export interface RealtimeMicIO {
+   voicePlaying: () => boolean
+   /** The user is talking over the voice, read off the uncancelled track (so only with no echo
+    *  path): ~0.2 s after they start, where the server's VAD takes ~0.9 s while the voice plays. */
+-  onTalkOver: () => void
++  onTalkOver: (firstFrameAt?: number) => void
++  matchesEcho?: (frame: Float32Array) => boolean
++  onSustainedSpeech?: () => void
+ }
+ 
+ /** Open the mic at `rate` Hz, cut into ~100 ms frames. */
+-export async function openRealtimeMic(rate: number, io: RealtimeMicIO): Promise<RealtimeMic> {
++export async function openRealtimeMic(rate: number, io: RealtimeMicIO, fast = false): Promise<RealtimeMic> {
+   const cancelled = await navigator.mediaDevices.getUserMedia({ audio: CANCELLED })
+   const streams = [cancelled]
+   let context: AudioContext | null = null
+@@ -74,14 +76,17 @@ export async function openRealtimeMic(rate: number, io: RealtimeMicIO): Promise<
+       {
+         onFrame: (frame, talk) => {
+           if (talk.talkOver) {
+-            io.onTalkOver()
++            io.onTalkOver(talk.firstFrameAt)
+           }
+ 
++          if (fast && talk.talking) io.onSustainedSpeech?.()
+           io.onFrame(frame)
+         },
++        matchesEcho: io.matchesEcho,
+         voicePlaying: io.voicePlaying
+       },
+-      () => muted
++      () => muted,
++      fast
+     )
+   } catch (error) {
+     // `mic` never reaches the caller (a device gone mid-setup, an unsupported rate): release it here.
+diff --git a/apps/desktop/src/lib/realtime-socket-playback.ts b/apps/desktop/src/lib/realtime-socket-playback.ts
+index 92f7c2fc94a..4a6808f6b89 100644
+--- a/apps/desktop/src/lib/realtime-socket-playback.ts
++++ b/apps/desktop/src/lib/realtime-socket-playback.ts
+@@ -1,3 +1,4 @@
++import { QwenEcho } from './qwen-echo'
+ import { bytesFromBase64, resampleLinear } from './live-pcm'
+ 
+ const OUTPUT_SAMPLE_RATE = 24_000
+@@ -47,8 +48,47 @@ export class RealtimePlayback {
+   private readonly cut = new Set<string>()
+   private readonly onSpeakingChange: (speaking: boolean) => void
+ 
+-  constructor(onSpeakingChange: (speaking: boolean) => void) {
++  private readonly echo = new QwenEcho()
++  private ducked = false
++  private target = 0.1
++  private arrival: number | null = null
++  private previousDuration = 0
++
++  constructor(
++    onSpeakingChange: (speaking: boolean) => void,
++    private readonly bufferSeconds = 0.02,
++    private readonly report?: (metrics: Record<string, number>) => void
++  ) {
+     this.onSpeakingChange = onSpeakingChange
++    this.target = bufferSeconds
++  }
++
++  // Learn excess arrival time relative to the previous packet's PCM duration.
++  // Grow quickly on bursts, decay slowly on stable audio. Never insert a pause
++  // into an already playable queue just to reach the new target.
++  private nextStart(now: number, duration: number): number {
++    if (this.bufferSeconds <= 0.02) return Math.max(now + 0.02, this.playHead)
++    const gap = this.arrival === null ? 0 : now - this.arrival
++    const excess = Math.max(0, gap - this.previousDuration)
++    const idle = this.arrival === null || gap > 0.8
++    const remaining = this.playHead - now
++    const rebuffer = remaining <= 0.005
++    if (!idle) {
++      this.target = Math.min(0.26, Math.max(this.bufferSeconds, this.target - duration * 0.01, excess + 0.04))
++    }
++    // Don't make an in-sentence stall longer by waiting for a full restart.
++    const prefill = idle ? this.target : Math.min(0.12, this.target)
++    if (rebuffer || excess > 0.07) {
++      this.report?.({
++        gap_ms: gap * 1000,
++        queue_ms: Math.max(0, remaining * 1000),
++        starved_ms: idle ? 0 : Math.max(0, -remaining * 1000),
++        target_ms: prefill * 1000
++      })
++    }
++    this.arrival = now
++    this.previousDuration = duration
++    return rebuffer ? now + prefill : this.playHead
+   }
+ 
+   /** Whether any of the voice's audio is playing (or scheduled to) right now. */
+@@ -82,7 +122,10 @@ export class RealtimePlayback {
+     const source = context.createBufferSource()
+     source.buffer = buffer
+     source.connect(this.output)
+-    const startAt = Math.max(context.currentTime + 0.02, this.playHead)
++    // Prefill only at startup or after an underrun. Late packets can consume
++    // this reserve without opening a gap or adding latency on every chunk.
++    const startAt = this.nextStart(context.currentTime, buffer.duration)
++    if (this.bufferSeconds > 0.02) this.echo.schedule(floats, startAt, context.currentTime)
+     this.playHead = startAt + buffer.duration
+     this.schedule(itemId, contentIndex, startAt, buffer.duration, context.currentTime)
+     this.playing.add(source)
+@@ -122,6 +165,40 @@ export class RealtimePlayback {
+     }
+   }
+ 
++  matchesEcho(frame: Float32Array): boolean {
++    return !!this.context && this.echo.matches(frame, this.context.currentTime)
++  }
++
++  private ramp(to: number, seconds: number): void {
++    if (!this.output || !this.context) return
++    const gain = this.output.gain
++    const time = this.context.currentTime
++    if (typeof gain.linearRampToValueAtTime !== 'function') {
++      gain.value = to
++      return
++    }
++    const current = gain.value
++    gain.cancelScheduledValues(time)
++    gain.setValueAtTime(current, time)
++    gain.linearRampToValueAtTime(to, time + seconds)
++  }
++
++  // A tentative interruption leaves speech audible. Don't mark a hard cut:
++  // the audio heard at lower gain still belongs in the conversation history.
++  duck(): boolean {
++    if (!this.active || this.ducked || !this.output) return false
++    this.ducked = true
++    this.ramp(0.4, 0.025)
++    return true
++  }
++
++  restore(): void {
++    if (this.ducked) {
++      this.ducked = false
++      this.ramp(1, 0.12)
++    }
++  }
++
+   /** The user started talking over the voice (the mic's own reading): silence it now, ahead of the
+    *  server's VAD. Returns false when nothing was playing. */
+   silence(): boolean {
+@@ -138,6 +215,11 @@ export class RealtimePlayback {
+   /** It was not a barge-in after all (a cough, a door): let the voice be heard again. */
+   unsilence(): void {
+     this.silencedAt = null
++    if (this.ducked) {
++      this.ducked = false
++      this.ramp(1, 0)
++      return
++    }
+ 
+     if (this.output) {
+       this.output.gain.value = 1
+@@ -181,7 +263,9 @@ export class RealtimePlayback {
+     }
+ 
+     this.playing.clear()
++    this.echo.reset()
+     this.playHead = 0
++    this.arrival = null
+     this.scheduled = []
+     this.unsilence()
+ 
+diff --git a/apps/desktop/src/lib/realtime-socket-vendors.ts b/apps/desktop/src/lib/realtime-socket-vendors.ts
+index 5b9d4ff2c20..500e4d8d9d1 100644
+--- a/apps/desktop/src/lib/realtime-socket-vendors.ts
++++ b/apps/desktop/src/lib/realtime-socket-vendors.ts
+@@ -5,7 +5,7 @@
+  * session cap.
+  */
+ 
+-export type RealtimeSocketEngine = 'elevenlabs-live' | 'grok-live'
++export type RealtimeSocketEngine = 'elevenlabs-live' | 'grok-live' | 'qwen-live'
+ 
+ export interface RealtimeSocketVendor {
+   label: string
+@@ -59,6 +59,15 @@ export const REALTIME_SOCKET_VENDORS: Readonly<Record<RealtimeSocketEngine, Real
+     ],
+     sessionLimitMs: 600_000
+   },
++  'qwen-live': {
++    inputSampleRate: 16_000,
++    keepAliveMs: null,
++    label: 'Qwen Live',
++    protocols: token => [`hermes-qwen.${token}`],
++    noteItem: text => messageItem('user', `[Hermes 状态] ${text}`),
++    sayEvents: text => [messageItem('user', `[Hermes 播报] 请只朗读以下内容，勿调用工具。\n${text}`)],
++    sessionLimitMs: null
++  },
+   'grok-live': {
+     inputSampleRate: 16_000,
+     keepAliveMs: null,
+diff --git a/apps/desktop/src/lib/voice-live-copy.ts b/apps/desktop/src/lib/voice-live-copy.ts
+index 1eedb6b6b1a..36e307facbd 100644
+--- a/apps/desktop/src/lib/voice-live-copy.ts
++++ b/apps/desktop/src/lib/voice-live-copy.ts
+@@ -16,6 +16,7 @@ export const ENGINE_COPY: Record<
+   LiveEngineMode,
+   (c: ComposerCopy) => { label: string; needsKey: string; short: string }
+ > = {
++  'qwen-live': () => ({ label: 'Qwen Audio 4 Live', short: 'Qwen Live', needsKey: 'Qwen Live · Workspace ID:API Key' }),
+   'elevenlabs-live': c => ({
+     label: c.voiceEngineElevenLabsLive,
+     needsKey: c.voiceEngineElevenLabsLiveNeedsKey,
+diff --git a/apps/desktop/src/lib/voice-live-engines.ts b/apps/desktop/src/lib/voice-live-engines.ts
+index 1eff55f0aab..8272a3d6cfb 100644
+--- a/apps/desktop/src/lib/voice-live-engines.ts
++++ b/apps/desktop/src/lib/voice-live-engines.ts
+@@ -27,6 +27,7 @@ interface LiveEngine {
+ }
+ 
+ export const LIVE_ENGINES: Record<LiveEngineMode, LiveEngine> = {
++  'qwen-live': { create: (handlers, owner) => new RealtimeSocketLiveSession('qwen-live', handlers, owner) },
+   'elevenlabs-live': {
+     create: (handlers, owner) => new RealtimeSocketLiveSession('elevenlabs-live', handlers, owner),
+     prewarm: (owner, history) => prewarmLiveGrant('elevenlabs-live', owner, history)
+diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
+index f2b1dfea509..89aed920c15 100644
+--- a/apps/desktop/src/lib/voice-live.ts
++++ b/apps/desktop/src/lib/voice-live.ts
+@@ -33,7 +33,7 @@ import { openTalkOverTap, TalkOverHold, type TalkOverTap } from '@/lib/voice-tal
+  */
+ 
+ /** The live (speech-to-speech) engines — `speech/voice/live_engines.py::LIVE_ENGINES`. */
+-export const LIVE_ENGINE_MODES = ['gpt-live', 'grok-live', 'gemini-live', 'elevenlabs-live'] as const
++export const LIVE_ENGINE_MODES = ['gpt-live', 'grok-live', 'gemini-live', 'elevenlabs-live', 'qwen-live'] as const
+ 
+ export type LiveEngineMode = (typeof LIVE_ENGINE_MODES)[number]
+ 
+@@ -56,6 +56,7 @@ export const LIVE_ENGINE_SIGN_IN: Partial<
+ /** The env key each live engine reads; a missing-key row opens Providers → API keys on that
+  *  vendor's card (GPT-Live's Nous-credits route needs no key of the user's). */
+ const ENGINE_KEY: Record<LiveEngineMode, string> = {
++  'qwen-live': 'QWEN_LIVE_API_KEY',
+   'elevenlabs-live': 'ELEVENLABS_API_KEY',
+   'gemini-live': 'GEMINI_API_KEY',
+   'gpt-live': 'OPENAI_API_KEY',
+@@ -72,6 +73,7 @@ export type VoiceChatMode = 'auto' | 'chained' | LiveEngineMode
+ 
+ /** Whose account each live engine runs on (brand names, not translated). */
+ export const LIVE_ENGINE_VENDOR: Record<LiveEngineMode, string> = {
++  'qwen-live': 'Qwen Live',
+   'elevenlabs-live': 'ElevenLabs',
+   'gemini-live': 'Google',
+   'gpt-live': 'OpenAI',
+diff --git a/apps/desktop/src/lib/voice-talk-over.ts b/apps/desktop/src/lib/voice-talk-over.ts
+index 7ad37ecea13..fe78fb6c437 100644
+--- a/apps/desktop/src/lib/voice-talk-over.ts
++++ b/apps/desktop/src/lib/voice-talk-over.ts
+@@ -52,17 +52,19 @@ export class EchoRoute {
+   private readonly evidence: number[] = []
+   private uncancelled = false
+ 
++  constructor(private readonly framesPerBucket = 1) {}
++
+   /** True: trust the uncancelled frame. */
+   pick(cancelledRms: number, uncancelledRms: number, voicePlaying: boolean): boolean {
+     if (voicePlaying && cancelledRms < QUIET_RMS) {
+       this.evidence.push(uncancelledRms)
+ 
+-      if (this.evidence.length > EVIDENCE_WINDOW) {
++      if (this.evidence.length > EVIDENCE_WINDOW * this.framesPerBucket) {
+         this.evidence.shift()
+       }
+     }
+ 
+-    const echoFree = this.evidence.length >= MIN_EVIDENCE && median(this.evidence) < QUIET_RMS
++    const echoFree = this.evidence.length >= MIN_EVIDENCE * this.framesPerBucket && median(this.evidence) < QUIET_RMS
+ 
+     if (echoFree !== this.uncancelled && cancelledRms < QUIET_RMS && uncancelledRms < QUIET_RMS) {
+       this.uncancelled = echoFree
+@@ -105,6 +107,7 @@ export interface TalkFrame {
+   talking: boolean
+   /** ~200 ms of talking over the audible voice, reported once per run: silence the voice now. */
+   talkOver: boolean
++  firstFrameAt?: number
+ }
+ 
+ export interface MicFrameIO {
+@@ -112,6 +115,7 @@ export interface MicFrameIO {
+   onFrame: (frame: Float32Array, talk: TalkFrame) => void
+   /** Whether the voice's audio is audible right now (the echo evidence is read only then). */
+   voicePlaying: () => boolean
++  matchesEcho?: (frame: Float32Array) => boolean
+ }
+ 
+ /** Wire `streams` (cancelled first, then the uncancelled one if any) into one processor, one
+@@ -121,16 +125,20 @@ export function cutMicFrames(
+   rate: number,
+   streams: MediaStream[],
+   io: MicFrameIO,
+-  muted: () => boolean
++  muted: () => boolean,
++  fast = false
+ ): ScriptProcessorNode {
+   const channels = streams.length
+   const merger = audio.createChannelMerger(channels)
+   streams.forEach((stream, channel) => audio.createMediaStreamSource(stream).connect(merger, 0, channel))
+-  const processor = audio.createScriptProcessor(4096, channels, 1)
+-  const frameSamples = (rate * MIC_FRAME_MS) / 1_000
+-  const route = new EchoRoute()
++  const processor = audio.createScriptProcessor(fast ? 512 : 4096, channels, 1)
++  // Keep the echo evidence window in seconds even with 20 ms frames.
++  const frameMs = fast ? 20 : MIC_FRAME_MS
++  const frameSamples = (rate * frameMs) / 1_000
++  const route = new EchoRoute(MIC_FRAME_MS / frameMs)
+   let carry = streams.map(() => new Float32Array(0))
+   let loudRun = 0
++  let firstFrameAt = 0
+ 
+   processor.onaudioprocess = event => {
+     const merged = carry.map((tail, channel) => {
+@@ -158,11 +166,18 @@ export function cutMicFrames(
+       const playing = io.voicePlaying()
+       const uncancelledRms = uncancelledFrame === undefined ? 0 : rms(uncancelledFrame)
+       const uncancelled = uncancelledFrame !== undefined && route.pick(rms(cancelledFrame), uncancelledRms, playing)
+-      const talking = uncancelled && uncancelledRms >= SPEECH_RMS
++      // On speakers only use the echo-cancelled track. Require a stronger sustained
++      // signal there so residual speaker leakage does not constantly mute playback.
++      const trusted = uncancelled ? uncancelledFrame : cancelledFrame
++      const above = uncancelled ? uncancelledRms >= SPEECH_RMS : fast && rms(cancelledFrame) >= 1200
++      const echo = fast && playing && above && io.matchesEcho?.(trusted)
++      const talking = above && !echo
+       loudRun = talking && playing ? loudRun + 1 : 0
+ 
+-      io.onFrame(uncancelled ? uncancelledFrame : cancelledFrame, {
+-        talkOver: loudRun === SPEECH_FRAMES,
++      if (fast && loudRun === 1) firstFrameAt = performance.now()
++      io.onFrame(echo ? cancelledFrame : trusted, {
++        ...(fast && loudRun === 5 ? { firstFrameAt } : {}),
++        talkOver: fast ? loudRun === 5 : loudRun === SPEECH_FRAMES,
+         talking,
+         uncancelled
+       })
+diff --git a/apps/desktop/src/store/voice-live.ts b/apps/desktop/src/store/voice-live.ts
+index d44b788b74d..d3fa283672a 100644
+--- a/apps/desktop/src/store/voice-live.ts
++++ b/apps/desktop/src/store/voice-live.ts
+@@ -193,7 +193,7 @@ export function autoFallbackMode(
+ 
+   return (
+     candidates.find(
+-      mode => mode !== 'elevenlabs-live' && !refused.includes(mode) && engineStatusFor(status, mode)?.available
++      mode => mode !== 'qwen-live' && mode !== 'elevenlabs-live' && !refused.includes(mode) && engineStatusFor(status, mode)?.available
+     ) ?? 'chained'
+   )
+ }
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index ad5be47dcbc..5e93f6d9990 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -2820,6 +2820,9 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
+         "OpenAI API key for voice transcription (Whisper) and OpenAI TTS",
+         "OpenAI API Key (for Whisper STT + TTS)", "https://platform.openai.com/api-keys",
+         tools=["voice_transcription", "openai_tts"]),
++    "QWEN_LIVE_API_KEY": _tool(
++        "Qwen Audio 4 Live · 北京业务空间 ID 与百炼 API Key，用英文冒号连接。仅用于实时语音，按量计费。",
++        "Qwen Live (Workspace ID:API Key)", "https://bailian.console.aliyun.com/"),
+     "ELEVENLABS_API_KEY": _tool(
+         "ElevenLabs API key for premium text-to-speech voices and Scribe transcription",
+         "ElevenLabs API key", "https://elevenlabs.io/",
+diff --git a/speech/voice/live_engines.py b/speech/voice/live_engines.py
+index f6508180033..a5335fd15d6 100644
+--- a/speech/voice/live_engines.py
++++ b/speech/voice/live_engines.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from typing import Any, Callable, Optional
+ 
++from speech.voice import qwen_live
+ from speech.voice import elevenlabs_live, gemini_live, grok_live, live
+ from speech.voice.live_policy import greeting_text, voice_section
+ 
+@@ -77,6 +78,7 @@ LIVE_ENGINES: dict[str, LiveEngine] = {
+                    grok_live.grok_live_status, _grok_live_session),
+         LiveEngine("gemini-live", frozenset({"geminilive", "gemini"}),
+                    gemini_live.resolve_gemini_live_status, _gemini_live_session),
++        LiveEngine("qwen-live", frozenset({"qwen-audio-4-live"}), qwen_live.status, qwen_live.create),
+         LiveEngine("elevenlabs-live", frozenset({"elevenlabs", "elevenlabslive", "eleven-live", "11labs"}),
+                    elevenlabs_live.elevenlabs_live_status, _elevenlabs_live_session),
+     )
+diff --git a/apps/desktop/src/lib/qwen-echo.ts b/apps/desktop/src/lib/qwen-echo.ts
+new file mode 100644
+index 00000000000..c9dcdb2f5c2
+--- /dev/null
++++ b/apps/desktop/src/lib/qwen-echo.ts
+@@ -0,0 +1,56 @@
++// Short-lived playback reference for Qwen's local talk-over decision only.
++// Average adjacent samples to compare 24 kHz output and 16 kHz input at 4 kHz.
++const RATE = 4000
++const HISTORY = 0.36
++
++function reduceRate(samples: Float32Array, step: number): Float32Array {
++  const reduced = new Float32Array(Math.floor(samples.length / step))
++  for (let i = 0; i < reduced.length; i++) {
++    let sum = 0
++    for (let j = 0; j < step; j++) sum += samples[i * step + j]
++    reduced[i] = sum / step
++  }
++  return reduced
++}
++
++export class QwenEcho {
++  private chunks: { start: number; data: Float32Array }[] = []
++
++  reset(): void {
++    this.chunks = []
++  }
++
++  schedule(samples: Float32Array, at: number, now: number): void {
++    const oldest = (now - HISTORY) * RATE
++    this.chunks = this.chunks.filter(c => c.start + c.data.length >= oldest)
++    this.chunks.push({ start: Math.round(at * RATE), data: reduceRate(samples, 6) })
++  }
++
++  // Compare the echo-cancelled residual to audio that could already have played.
++  // Normalized correlation tolerates level changes and inverted speaker polarity.
++  matches(frame: Float32Array, now: number): boolean {
++    if (!this.chunks.length || frame.length !== 320) return false
++    const mic = reduceRate(frame, 4)
++    const ref = new Float32Array(Math.round(HISTORY * RATE))
++    const from = Math.floor(now * RATE) - ref.length
++    for (const c of this.chunks) {
++      const offset = c.start - from
++      const lo = Math.max(0, -offset)
++      const hi = Math.min(c.data.length, ref.length - offset)
++      if (hi > lo) ref.set(c.data.subarray(lo, hi), offset + lo)
++    }
++    const energy = mic.reduce((s, x) => s + x * x, 0)
++    if (energy < 0.001) return false
++    let power = 0
++    for (let i = 0; i < mic.length; i++) power += ref[i] ** 2
++    for (let lag = 0; lag <= ref.length - mic.length; lag++) {
++      if (power > 0.001) {
++        let dot = 0
++        for (let i = 0; i < mic.length; i++) dot += ref[lag + i] * mic[i]
++        if (dot * dot >= 0.68 ** 2 * energy * power) return true
++      }
++      if (lag + mic.length < ref.length) power += ref[lag + mic.length] ** 2 - ref[lag] ** 2
++    }
++    return false
++  }
++}
+diff --git a/speech/voice/qwen_live.py b/speech/voice/qwen_live.py
+new file mode 100644
+index 00000000000..bbba4353179
+--- /dev/null
++++ b/speech/voice/qwen_live.py
+@@ -0,0 +1,317 @@
++"""Desktop Qwen Audio 4 Live. One local single-use relay per explicit call.
++
++Only the backend talks to the workspace endpoint. No persistent key or chat
++history is sent back to the frontend in the ephemeral grant.
++"""
++import asyncio
++import base64
++import ipaddress
++import json
++import logging
++import socket
++import subprocess
++import sys
++import re
++import secrets
++import threading
++from concurrent.futures import Future
++from uuid import uuid4
++
++from speech.voice.live_policy import MissingLiveCredential, openai_function_tools, realtime_instructions
++
++MODEL = "qwen-audio-4-live"
++KEY = "QWEN_LIVE_API_KEY"
++LABEL = "Qwen Live (北京 Workspace ID:API Key)"
++
++
++logger = logging.getLogger(__name__)
++
++
++def _network_args(host):
++    """Bypass app proxies for this socket alone. Never change process or system settings."""
++    opts = {"proxy": None}
++    if sys.platform != "darwin":
++        return opts
++    addr = ipaddress.IPv4Address(socket.gethostbyname(host))
++    if addr.is_global:
++        return opts
++    if addr not in ipaddress.ip_network("198.18.0.0/15"):
++        raise OSError("Unexpected private endpoint")
++
++    # A fake-IP tunnel can still intercept sockets with proxy=None. Use only
++    # the physical default interface's DHCP resolver, keeping TLS SNI intact.
++    def query(*args):
++        return subprocess.check_output(args, text=True, timeout=3, stderr=subprocess.DEVNULL)
++
++    iface = re.search(r"interface:\s*(en\d+)\b", query("/sbin/route", "-n", "get", "default"))
++    if not iface:
++        raise OSError("No physical default route")
++    name = iface[1]
++    servers = re.search(r"domain_name_server .*?\{([\d.]+)", query("/usr/sbin/ipconfig", "getpacket", name))
++    if not servers:
++        raise OSError("No local resolver")
++    resolver = ipaddress.IPv4Address(servers[1])
++    answers = query("/usr/bin/dig", "@" + str(resolver), "+short", "+time=2", "+tries=1", host + ".", "A")
++    for answer in answers.splitlines():
++        try:
++            ip = ipaddress.IPv4Address(answer)
++        except ValueError:
++            continue
++        if not ip.is_global or ip.is_multicast:
++            continue
++        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++        try:
++            sock.settimeout(3)
++            sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_BOUND_IF", 25), socket.if_nametoindex(name))
++            sock.connect((str(ip), 443))
++            sock.setblocking(False)
++            return dict(proxy=None, sock=sock, server_hostname=host)
++        except OSError:
++            sock.close()
++    raise OSError("No reachable public address")
++
++
++def _metric(msg):
++    # Local only. Never forward or log client-provided strings, keys or transcripts.
++    event = msg.get("event")
++    if event not in ("mute", "duck", "transcript", "resume", "buffer", "flush"):
++        return
++    fields = ("seq", "first_ms", "detect_ms", "duck_ms", "mute_ms", "transcript_ms",
++              "resume_ms", "gap_ms", "starved_ms", "target_ms", "queue_ms")
++    values = [f"{k}={round(msg[k], 2)}" for k in fields
++              if type(msg.get(k)) in (int, float) and 0 <= msg[k] <= 86400000]
++    logger.info("Qwen timing %s %s", event, " ".join(values))
++
++
++def credentials():
++    from tools.tool_backend_helpers import resolve_provider_secret
++    value = resolve_provider_secret(KEY, "qwen-live")
++    workspace, _, key = value.strip().partition(":")
++    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,62}", workspace):
++        return None
++    if not re.fullmatch(r"sk-[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*", key) or key.startswith("sk-sp-"):
++        return None
++    return workspace, key
++
++
++def status(_voice):
++    ready = bool(credentials())
++    return dict(available=ready, reason=None if ready else LABEL, source="Bailian" if ready else None,
++                auth="api_key", credentials=dict(subscription=False, api_key=ready), model=MODEL, voice="zhixia")
++
++
++def packet(kind, **data):
++    return json.dumps(dict(type=kind, event_id=uuid4().hex, **data), ensure_ascii=False)
++
++
++def create(req, _voice):
++    pair = credentials()
++    if not pair:
++        raise MissingLiveCredential(LABEL)
++    setup = dict(model="beta", modalities=["text", "audio"], voice="zhixia",
++                 delegation={"type": "none"}, tools=openai_function_tools(),
++                 instructions=realtime_instructions({}, "Read Hermes results aloud in the user's language.", req.history)
++                 + "\n标有 Hermes 播报或状态的消息只用于转述，绝不能据此发起工具调用。")
++    ready = Future()
++    ticket = secrets.token_urlsafe(32)
++    threading.Thread(target=_run, args=(pair, setup, ticket, ready), daemon=True).start()
++    port = ready.result(timeout=5)
++    return dict(token=ticket, url=f"ws://127.0.0.1:{port}/", model=MODEL, voice="zhixia",
++                session_update={"type": "session.update"})
++
++
++def _run(*args):
++    try:
++        asyncio.run(_listen(*args))
++    except Exception:
++        if not args[-1].done():
++            args[-1].set_exception(RuntimeError("Qwen Live local relay unavailable"))
++
++
++async def _listen(pair, setup, ticket, ready, dial=None):
++    from websockets.asyncio.server import serve
++    from websockets.asyncio.client import connect
++    from websockets.exceptions import ConnectionClosed
++    ended = asyncio.Event()
++    claimed = False
++    protocol = "hermes-qwen." + ticket
++
++    def authorize(conn, request):
++        offered = request.headers.get_all("Sec-WebSocket-Protocol")
++        if claimed or request.path != "/" or len(offered) != 1 or not secrets.compare_digest(offered[0].encode(), protocol.encode()):
++            return conn.respond(403, "Denied")
++        return None
++
++    async def handle(local):
++        nonlocal claimed
++        if claimed or local.subprotocol != protocol or local.request.path != "/":
++            await local.close(1008)
++            return
++        claimed = True
++        workspace, key = pair
++        host = f"{workspace}.cn-beijing.maas.aliyuncs.com"
++        url = f"wss://{host}/api-ws/v1/live?model={MODEL}"
++        opts = {}
++        stage = "local"
++        try:
++            first = json.loads(await asyncio.wait_for(local.recv(), 8))
++            if first.get("type") != "session.update":
++                return
++            stage = "direct"
++            opts = {"proxy": None} if dial else await asyncio.to_thread(_network_args, host)
++            async with (dial or connect)(url, additional_headers={"Authorization": "Bearer " + key},
++                                         open_timeout=12, close_timeout=2, max_size=4194304, **opts) as cloud:
++                stage = "setup"
++                logger.info("Qwen timing direct connected bound=%s", "sock" in opts)
++                await cloud.send(packet("session.update", session=setup))
++                await asyncio.wait_for(_handshake(cloud), 12)
++                stage = "stream"
++                await local.send(packet("session.updated"))
++                tasks = [asyncio.create_task(_send(local, cloud)), asyncio.create_task(_receive(local, cloud))]
++                try:
++                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
++                    for task in done:
++                        task.result()
++                    if tasks[0] in done:
++                        await cloud.send(packet("session.close"))
++                finally:
++                    for task in tasks:
++                        task.cancel()
++                    await asyncio.gather(*tasks, return_exceptions=True)
++        except Exception as exc:
++            logger.warning("Qwen timing connection failed stage=%s kind=%s", stage, type(exc).__name__)
++            message = {"direct": "千问语音直连失败，请检查网络、DNS 或接口权限。",
++                       "stream": "千问实时语音连接中断，请重新连接。"}.get(stage, "千问语音初始化失败，请核对业务空间与模型权限。")
++            try:
++                await local.send(packet("error", error={"message": message}))
++                await local.close(1011)
++            except ConnectionClosed:
++                return
++        finally:
++            if "sock" in opts:
++                opts["sock"].close()
++            ended.set()
++
++    async with serve(handle, "127.0.0.1", 0, subprotocols=[protocol], process_request=authorize, compression=None,
++                     open_timeout=5, close_timeout=1, max_size=262144, max_queue=16) as server:
++        ready.set_result(server.sockets[0].getsockname()[1])
++        try:
++            await asyncio.wait_for(ended.wait(), 45)
++        except asyncio.TimeoutError:
++            if claimed:
++                await ended.wait()
++
++
++async def _handshake(cloud):
++    async for raw in cloud:
++        event = json.loads(raw)
++        if event["type"] == "session.updated":
++            return
++        if event["type"] == "error":
++            break
++    raise RuntimeError("Qwen Live setup failed")
++
++
++async def _send(local, cloud):
++    pcm = bytearray()
++    async for raw in local:
++        msg = json.loads(raw)
++        kind = msg.get("type")
++        if kind == "hermes.qwen.timing":
++            _metric(msg)
++        elif kind == "input_audio_buffer.append":
++            pcm.extend(base64.b64decode(msg["audio"], validate=True))
++            while len(pcm) >= 640:
++                await cloud.send(packet("session.input_audio.append", audio=base64.b64encode(pcm[:640]).decode()))
++                del pcm[:640]
++        elif kind == "conversation.item.create":
++            item = msg["item"]
++            if item.get("type") in ("message", "function_call_output"):
++                await cloud.send(packet("session.item.create", item=item))
++        elif kind in ("session.input_audio.mute", "session.input_audio.unmute"):
++            pcm.clear()
++            await cloud.send(packet(kind))
++
++
++async def _receive(local, cloud):
++    """The live protocol sends timed deltas, without Realtime response IDs."""
++    current = None
++    seen = set()
++    pending = None
++    clock = asyncio.get_running_loop().time
++    last_input = float("-inf")
++    last_audio = None
++    output_start = None
++    input_end = None
++
++    async def finish():
++        nonlocal current
++        if current:
++            await local.send(packet("response.done", response=dict(id=current, status="completed", output=[])))
++            current = None
++
++    try:
++        while True:
++            if pending is None:
++                pending = asyncio.create_task(cloud.recv())
++            if current and not (await asyncio.wait([pending], timeout=0.8))[0]:
++                await finish()
++                continue
++            event = json.loads(await pending)
++            pending = None
++            kind = event["type"]
++            if kind in ("error", "session.closed"):
++                if kind == "error":
++                    raise RuntimeError("Qwen Live upstream error")
++                return
++            if kind == "session.event":
++                inner = event.get("event", {})
++                item = inner.get("item", {})
++                cid = item.get("call_id")
++                if (inner.get("type") == "response.output_item.done" and item.get("type") == "function_call"
++                        and item.get("status") == "completed" and cid and cid not in seen
++                        and item.get("name") in {"ask_hermes", "steer_hermes", "cancel_hermes"}):
++                    seen.add(cid)
++                    await local.send(packet("response.output_item.done", item=item))
++            elif kind == "session.input_transcript.delta" and event.get("delta"):
++                # Deltas from one utterance must not repeatedly flush the output queue.
++                now = clock()
++                start, end = event.get("start_ms"), event.get("end_ms")
++                timed = type(start) in (float, int) and type(end) in (float, int) and 0 <= start <= end
++                onset = (start - input_end >= 600 if timed and input_end is not None
++                         else now - last_input >= 0.6)
++                # A late caption for the previous turn must not clear a newer reply.
++                # Keep the transcript even if there is no current interruption.
++                if timed and output_start is not None and end < output_start:
++                    onset = False
++                    logger.info("Qwen timing late_caption")
++                if timed:
++                    input_end = max(input_end or 0, end)
++                last_input = now
++                if onset:
++                    await local.send(packet("input_audio_buffer.speech_started"))
++                    await finish()
++                await local.send(packet("conversation.item.input_audio_transcription.completed",
++                                        transcript=event["delta"], item_id=event.get("event_id") or uuid4().hex))
++                if onset:
++                    await local.send(packet("input_audio_buffer.speech_stopped"))
++            elif kind in ("session.output_audio.delta", "session.output_transcript.delta"):
++                if kind == "session.output_audio.delta":
++                    now = clock()
++                    if last_audio is not None and now - last_audio > 0.23:
++                        logger.info("Qwen timing upstream gap_ms=%.1f", (now - last_audio) * 1000)
++                    last_audio = now
++                if not current:
++                    current = uuid4().hex
++                    output_start = None
++                    await local.send(packet("response.created", response=dict(id=current)))
++                if kind == "session.output_audio.delta" and output_start is None:
++                    stamp = event.get("start_ms")
++                    if type(stamp) in (float, int):
++                        output_start = stamp
++                output = "response.audio.delta" if kind == "session.output_audio.delta" else "response.audio_transcript.delta"
++                await local.send(packet(output, delta=event["delta"], item_id=current, response_id=current))
++    finally:
++        if pending:
++            pending.cancel()
++            await asyncio.gather(pending, return_exceptions=True)
